@@ -72,7 +72,26 @@ jobs:
           cd llama-hs
           mkdir -p dist
           cp build/bin/llama-hs-extract-batch dist/
-          find build -name '*.so*' -type f -exec cp -a {} dist/ \; || true
+          # shared libs (keep symlinks too, they are what the ELF needs)
+          find build -name '*.so*' \( -type f -o -type l \) -exec cp -a {} dist/ \;
+          # CUDA runtime must travel with the binary (Colab has cublas via torch, driver via system)
+          cp /usr/local/cuda-12.4/lib64/libcudart.so.12 dist/
+          # recreate the versioned symlinks (libX.so.0 -> libX.so.0.19.0)
+          ( cd dist && for f in *.so.*.*; do ln -sf "$f" "$(echo "$f" | sed -E 's/(\.so\.[0-9]+)\..*/\1/')"; done )
+          cat > dist/run.sh <<'LAUNCHER'
+          #!/bin/bash
+          # Self-contained launcher for llama-hs-extract-batch (CUDA sm_75 build).
+          HERE="$(cd "$(dirname "$0")" && pwd)"
+          EXTRA="/usr/local/cuda/lib64:/usr/local/cuda-12.4/lib64"
+          for d in /usr/local/lib/python3*/dist-packages/nvidia/cublas/lib \
+                   /usr/local/lib/python3*/site-packages/nvidia/cublas/lib \
+                   /usr/lib/python3/dist-packages/nvidia/cublas/lib; do
+            [ -d "$d" ] && EXTRA="$EXTRA:$d"
+          done
+          export LD_LIBRARY_PATH="$HERE:$EXTRA:${LD_LIBRARY_PATH:-}"
+          exec "$HERE/llama-hs-extract-batch" "$@"
+          LAUNCHER
+          chmod +x dist/run.sh
           cp "$GITHUB_WORKSPACE/pr_sha.txt" dist/
           ls -la dist/
           tar -czf "$GITHUB_WORKSPACE/llama-hs-cuda75.tar.gz" -C dist .
@@ -88,6 +107,7 @@ jobs:
       - name: Publish release asset (public download for Colab)
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if gh release view v1 >/dev/null 2>&1; then
             gh release upload v1 llama-hs-cuda75.tar.gz --clobber
