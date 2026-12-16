@@ -1,0 +1,79 @@
+name: build-hs-cuda
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: build-hs-cuda
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Fetch llama.cpp PR 27073
+        run: |
+          set -eux
+          git clone --filter=blob:none https://github.com/ggml-org/llama.cpp llama-hs
+          cd llama-hs
+          git fetch origin pull/27073/head
+          git checkout FETCH_HEAD
+          git rev-parse HEAD | tee /tmp/pr_sha.txt
+
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19
+        with:
+          cuda: '12.4.1'
+          method: 'network'
+          sub-packages: '["nvcc","cudart","cublas","curand","thrust"]'
+          non-cuda-sub-packages: '["libcublas","libcurand"]'
+
+      - name: Configure
+        run: |
+          set -eux
+          cd llama-hs
+          cmake -B build \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=75 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_CURL=OFF \
+            -DGGML_NATIVE=OFF
+
+      - name: Build target
+        run: |
+          set -eux
+          cd llama-hs
+          cmake --build build -j"$(nproc)" --target llama-hs-extract-batch
+          ls -la build/bin/
+          ldd build/bin/llama-hs-extract-batch
+
+      - name: Self test (no model needed)
+        run: |
+          set -eux
+          cd llama-hs
+          ./build/bin/llama-hs-extract-batch --self-test
+
+      - name: Package
+        run: |
+          set -eux
+          cd llama-hs
+          mkdir -p dist
+          cp build/bin/llama-hs-extract-batch dist/
+          # shared libs the binary needs, if any were built as .so
+          find build -name '*.so*' -type f -exec cp -a {} dist/ \; || true
+          ls -la dist/
+          tar -czf "$GITHUB_WORKSPACE/llama-hs-cuda75.tar.gz" -C dist .
+          ls -la "$GITHUB_WORKSPACE/llama-hs-cuda75.tar.gz"
+          sha256sum "$GITHUB_WORKSPACE/llama-hs-cuda75.tar.gz"
+          cp /tmp/pr_sha.txt dist/PR_SHA.txt || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-hs-cuda75
+          path: llama-hs-cuda75.tar.gz
+          retention-days: 90
